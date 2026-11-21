@@ -60,7 +60,14 @@ Reading is always allowed. Writing is guarded by these rules, all enforced insid
   background position), a change by anything else locks all writes: the user moving it in the UI, an alarm, a
   quantifier following a value the machine reports, a ramp/soak program. Writes return `409` until
   `POST /release`. Small differences caused by rounding are ignored (one quantifier step for sliders, 0.5° for
-  the SV; 3 °F / 1.5 °C for the Kaleido, which keeps its target in whole °C).
+  the SV; 3 °F / 1.5 °C for the Kaleido, which keeps its target in whole °C). Two things Artisan or the machine
+  does by itself are not taken as a takeover:
+  * For 15 s after an SV write, an SV the PID settles on by itself is adopted as the expected value, as long as it
+    stays within twice the SV tolerance of the old or the requested value (a hardware PID rounding the target, or
+    ignoring a small step). The real target is always `pid.sv`.
+  * When Artisan re-aligns the background in time (on START and on events such as CHARGE, depending on the
+    background's align setting), the new time shift becomes the expected one. Temperature shifts are still checked.
+    Loading another background drops the API's expected shift.
 * **The PID owns its heat slider.** While the PID is on, the slider it drives (the PID's positive target) is not
   checked for overrides and the API refuses to write it.
 * **No target jumps.** A background move is refused if it would change the PID target by more than the max SV

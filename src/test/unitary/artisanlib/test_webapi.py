@@ -12,7 +12,7 @@ from unittest.mock import Mock
 import pytest
 from aiohttp.test_utils import TestClient, TestServer
 
-from artisanlib.webapi import WebAPI, WebAPIConfig, AppAdapter, MANUAL_OVERRIDE_GRACE, FALLBACK_NONE
+from artisanlib.webapi import WebAPI, WebAPIConfig, AppAdapter, MANUAL_OVERRIDE_GRACE, SV_SETTLE_WINDOW, FALLBACK_NONE
 
 
 class FakeAdapter:
@@ -454,6 +454,45 @@ async def test_sv_tolerance_from_pid_info(adapter:FakeAdapter) -> None:
 
 
 @pytest.mark.asyncio
+async def test_sv_adopts_value_hardware_pid_settles_on(adapter:FakeAdapter) -> None:
+    # seen on the Kaleido M2: 346F requested, machine reports 342F (whole degrees C)
+    adapter.pid['sv_tolerance'] = 3.0
+    adapter.pid['sv'] = 337.0
+    api = WebAPI(adapter, WebAPIConfig(min_interval=0))
+    client = await make_client(api)
+    try:
+        assert (await client.post('/api/v1/sv', json={'value': 346})).status == 200
+        _age_writes(api)
+        adapter.pid['sv'] = 342.0
+        assert (await (await client.get('/api/v1/state')).json())['control']['override'] is False
+        assert api._control.expected_sv == 342.0 # pylint: disable=protected-access
+        # machine ignores a small step and keeps reporting the previous target
+        assert (await client.post('/api/v1/sv', json={'value': 346})).status == 200
+        _age_writes(api)
+        assert (await (await client.get('/api/v1/state')).json())['control']['override'] is False
+        # a far-off value is still a takeover, even inside the settle window
+        adapter.pid['sv'] = 380.0
+        state = await (await client.get('/api/v1/state')).json()
+        assert 'SV changed externally' in state['control']['override_reason']
+    finally:
+        await client.close()
+
+
+@pytest.mark.asyncio
+async def test_sv_settling_ends_after_window(adapter:FakeAdapter) -> None:
+    adapter.pid['sv_tolerance'] = 3.0
+    api = WebAPI(adapter, WebAPIConfig(min_interval=0))
+    client = await make_client(api)
+    try:
+        assert (await client.post('/api/v1/sv', json={'value': 346})).status == 200
+        api._control.last_sv_write = time.monotonic() - SV_SETTLE_WINDOW - 1 # pylint: disable=protected-access
+        adapter.pid['sv'] = 342.0 # user nudged the SV later on
+        assert (await (await client.get('/api/v1/state')).json())['control']['override'] is True
+    finally:
+        await client.close()
+
+
+@pytest.mark.asyncio
 async def test_stop_applies_fallback_even_when_locked(adapter:FakeAdapter) -> None:
     adapter.values[3] = 80
     api = WebAPI(adapter, WebAPIConfig(min_interval=0, watchdog_slider=3, watchdog_value=0))
@@ -630,6 +669,68 @@ async def test_background_shift(adapter:FakeAdapter) -> None:
         assert 'background moved externally' in state['control']['override_reason']
         assert (await client.post('/api/v1/release')).status == 200
         assert api._control.expected_shift == (0, -30) # pylint: disable=protected-access
+    finally:
+        await client.close()
+
+
+def _age_alignment(api:WebAPI) -> None:
+    c = api._control # pylint: disable=protected-access
+    c.last_shift_write = 0.0
+    if c.align_changed is not None:
+        c.align_changed = time.monotonic() - MANUAL_OVERRIDE_GRACE - 1
+
+
+@pytest.mark.asyncio
+async def test_background_alignment_on_events_is_not_a_takeover(adapter:FakeAdapter) -> None:
+    adapter.timeindex = [-1, 0, 0, 0, 0, 0, 0, 0]
+    api = WebAPI(adapter, WebAPIConfig(min_interval=0))
+    client = await make_client(api)
+    try:
+        assert (await client.post('/api/v1/background', json={'shift_temp': 3})).status == 200
+        _age_alignment(api)
+        assert (await (await client.get('/api/v1/state')).json())['control']['override'] is False
+        # CHARGE: Artisan aligns the background with it
+        adapter.timeindex = [26, 0, 0, 0, 0, 0, 0, 0]
+        adapter.bg['shift_time'] = -15
+        assert (await (await client.get('/api/v1/state')).json())['control']['override'] is False
+        assert api._control.expected_shift == (3, -15) # pylint: disable=protected-access
+        _age_alignment(api)
+        assert (await (await client.get('/api/v1/state')).json())['control']['override'] is False
+        # a later time move without an event is the user's
+        adapter.bg['shift_time'] = -5
+        state = await (await client.get('/api/v1/state')).json()
+        assert 'background moved externally' in state['control']['override_reason']
+    finally:
+        await client.close()
+
+
+@pytest.mark.asyncio
+async def test_background_alignment_does_not_hide_temp_moves(adapter:FakeAdapter) -> None:
+    api = WebAPI(adapter, WebAPIConfig(min_interval=0))
+    client = await make_client(api)
+    try:
+        assert (await client.post('/api/v1/background', json={'shift_temp': 3})).status == 200
+        _age_alignment(api)
+        adapter.timeindex = [26, 0, 0, 0, 0, 0, 0, 0]
+        adapter.bg['shift_time'] = -15
+        adapter.bg['shift_temp'] = 0
+        state = await (await client.get('/api/v1/state')).json()
+        assert 'background moved externally' in state['control']['override_reason']
+    finally:
+        await client.close()
+
+
+@pytest.mark.asyncio
+async def test_loading_another_background_is_not_a_takeover(adapter:FakeAdapter) -> None:
+    api = WebAPI(adapter, WebAPIConfig(min_interval=0))
+    client = await make_client(api)
+    try:
+        assert (await client.post('/api/v1/background', json={'shift_temp': 3, 'shift_time': 30})).status == 200
+        _age_alignment(api)
+        assert (await (await client.get('/api/v1/state')).json())['control']['override'] is False
+        adapter.bg.update({'title': 'other', 'shift_temp': 0, 'shift_time': -40})
+        assert (await (await client.get('/api/v1/state')).json())['control']['override'] is False
+        assert api._control.expected_shift is None # pylint: disable=protected-access
     finally:
         await client.close()
 

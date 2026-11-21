@@ -80,6 +80,11 @@ EVENT_NAMES: Final[tuple[str, ...]] = ('CHARGE', 'DRY', 'FCs', 'FCe', 'SCs', 'SC
 MAX_WAIT_TIMEOUT: Final[float] = 120.0
 MANUAL_OVERRIDE_GRACE: Final[float] = 3.0 # seconds to wait for a queued slider move to land before comparing
 SV_TOLERANCE: Final[float] = 0.5 # SV differences below this are not considered an external change
+# For this long after an API SV write, an SV the PID settles on by itself (a hardware PID rounding the
+# target to its own resolution, or still reporting the previous value) is adopted as the expected SV
+# instead of being taken as a takeover, as long as it stays near the old or the requested value.
+SV_SETTLE_WINDOW: Final[float] = 15.0 # seconds
+SV_SETTLE_SLACK: Final[float] = 2.0 # times the PID's sv_tolerance
 SV_MODES: Final[tuple[str, ...]] = ('manual', 'ramp_soak', 'background')
 SETTABLE_SV_MODES: Final[tuple[str, ...]] = ('manual', 'background') # ramp/soak needs a program set up in the PID dialog
 MAX_LOOKAHEAD: Final[int] = 60 # seconds
@@ -134,13 +139,18 @@ class WebAPIConfig:
 class ControlState:
     expected: dict[int, int] = field(default_factory=dict) # last value set via the API per slider
     last_write: dict[int, float] = field(default_factory=dict) # time of last write per slider
-    expected_sv: float|None = None  # last SV set via the API
+    expected_sv: float|None = None  # last SV set via the API (or the value the PID settled on after it)
     last_sv_write: float|None = None
+    sv_settle_range: tuple[float, float]|None = None # SVs adopted while settling after the last write
     expected_pid: bool|None = None  # last PID state set via the API
     last_pid_write: float|None = None
     expected_mode: str|None = None  # last PID SV mode set via the API
     expected_shift: tuple[int, int]|None = None # (temp, time) background shift after the last API move
     last_shift_write: float|None = None
+    # Artisan re-aligns the background in time by itself on START and on events (CHARGE, ...);
+    # time shifts seen around such a change are re-baselined instead of taken as a takeover
+    align_signature: tuple[Any, ...]|None = None
+    align_changed: float|None = None
     override: bool = False
     override_reason: str = ''
     watchdog_armed: bool = False
@@ -263,8 +273,16 @@ class WebAPI:
                     sv = pid.get('sv')
                     if pid.get('mode') != 'manual':
                         reason = f"SV mode changed to {pid.get('mode')}"
-                    elif sv is None or abs(sv - c.expected_sv) >= float(pid.get('sv_tolerance', SV_TOLERANCE)):
-                        reason = f'SV changed externally ({c.expected_sv} -> {sv})'
+                    elif sv is None:
+                        reason = 'SV changed externally (no SV)'
+                    elif abs(sv - c.expected_sv) >= float(pid.get('sv_tolerance', SV_TOLERANCE)):
+                        settle = c.sv_settle_range
+                        if (settle is not None and now - (c.last_sv_write or 0.0) < SV_SETTLE_WINDOW
+                                and settle[0] <= sv <= settle[1]):
+                            _log.debug('WebAPI: PID settled on SV %s (requested %s)', sv, c.expected_sv)
+                            c.expected_sv = float(sv)
+                        else:
+                            reason = f'SV changed externally ({c.expected_sv} -> {sv})'
                 if not reason and c.expected_pid is not None and now - (c.last_pid_write or 0.0) >= MANUAL_OVERRIDE_GRACE:
                     active = bool(pid.get('active'))
                     if active != c.expected_pid:
@@ -273,10 +291,22 @@ class WebAPI:
                 mode = self._adapter.pid_info().get('mode')
                 if mode != c.expected_mode:
                     reason = f'SV mode changed externally ({c.expected_mode} -> {mode})'
-            if not reason and c.expected_shift is not None and now - (c.last_shift_write or 0.0) >= MANUAL_OVERRIDE_GRACE:
+            if not reason and c.expected_shift is not None:
                 bg = self._adapter.background_info()
                 shift = (int(bg.get('shift_temp', 0)), int(bg.get('shift_time', 0)))
-                if shift != c.expected_shift:
+                signature = (bg.get('title'), self._adapter.is_recording(), self._adapter.event_signature())
+                if signature != c.align_signature:
+                    if c.align_signature is not None and signature[0] != c.align_signature[0]:
+                        # another background was loaded: the API's moves applied to the old one
+                        c.expected_shift = None
+                    c.align_signature = signature
+                    c.align_changed = now
+                if (c.expected_shift is not None and c.align_changed is not None
+                        and now - c.align_changed < MANUAL_OVERRIDE_GRACE and shift[1] != c.expected_shift[1]):
+                    # Artisan aligned the background to START or a new event; only time moves
+                    c.expected_shift = (c.expected_shift[0], shift[1])
+                if (c.expected_shift is not None and shift != c.expected_shift
+                        and now - (c.last_shift_write or 0.0) >= MANUAL_OVERRIDE_GRACE):
                     reason = f'background moved externally (temp, time {c.expected_shift} -> {shift})'
             if reason:
                 c.override = True
@@ -426,6 +456,9 @@ class WebAPI:
                 return self._error(422, f'SV step {abs(target - current):.1f} exceeds max_sv_step {self._config.max_sv_step}')
             self._control.expected_sv = target
             self._control.last_sv_write = now
+            slack = SV_SETTLE_SLACK * float(pid.get('sv_tolerance', SV_TOLERANCE))
+            low, high = (target, target) if current is None else (min(target, current), max(target, current))
+            self._control.sv_settle_range = (low - slack, high + slack)
             self._arm_watchdog()
         self._adapter.set_sv(target)
         return self._json({'requested': value, 'sv': target, 'clamped': target != value})
@@ -527,6 +560,9 @@ class WebAPI:
             shift = (int(bg.get('shift_temp', 0)) + temp, int(bg.get('shift_time', 0)) + time_s)
             self._control.expected_shift = shift
             self._control.last_shift_write = now
+            if self._control.align_signature is None or self._control.align_signature[0] != bg.get('title'):
+                self._control.align_signature = (bg.get('title'), self._adapter.is_recording(), self._adapter.event_signature())
+                self._control.align_changed = None
             self._arm_watchdog()
         self._adapter.shift_background(temp, time_s)
         return self._json({'shift_temp': shift[0], 'shift_time': shift[1]})
