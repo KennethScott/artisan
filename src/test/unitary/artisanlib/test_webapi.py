@@ -594,6 +594,29 @@ async def test_pid_owns_heat_slider_while_active(adapter:FakeAdapter) -> None:
 
 
 @pytest.mark.asyncio
+async def test_heat_slider_expectation_dropped_once_pid_owns_it(adapter:FakeAdapter) -> None:
+    # seen 2026-11-21: API drove the burner, user switched the PID on for preheat, a release recorded
+    # the PID's burner value (100), then an alarm switched the PID off and set the burner to 55 at CHARGE
+    adapter.heat = 3
+    api = WebAPI(adapter, WebAPIConfig(min_interval=0))
+    client = await make_client(api)
+    try:
+        assert (await client.post('/api/v1/slider', json={'slider': 3, 'value': 40})).status == 200
+        _age_writes(api)
+        adapter.pid['active'] = True # user: PID on (not via the API)
+        adapter.values[3] = 100
+        assert (await (await client.get('/api/v1/state')).json())['control']['override'] is False
+        assert (await client.post('/api/v1/release')).status == 200
+        adapter.pid['active'] = False # alarm: PID off, burner 55
+        adapter.values[3] = 55
+        assert (await (await client.get('/api/v1/state')).json())['control']['override'] is False
+        # and the API can drive the burner again
+        assert (await client.post('/api/v1/slider', json={'slider': 3, 'value': 50})).status == 200
+    finally:
+        await client.close()
+
+
+@pytest.mark.asyncio
 async def test_pid_mode_and_lookahead(adapter:FakeAdapter) -> None:
     client = await make_client(WebAPI(adapter, WebAPIConfig(min_interval=0)))
     try:

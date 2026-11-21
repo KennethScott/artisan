@@ -259,8 +259,12 @@ class WebAPI:
                 return
             reason = ''
             pid_slider = self._pid_driven_slider()
+            if pid_slider is not None:
+                # the PID owns its heat slider now; whatever the API set (or a release recorded) there
+                # before is stale and would be mistaken for a takeover once the PID lets go of it
+                c.expected.pop(pid_slider, None)
             for n, expected in c.expected.items():
-                if now - c.last_write.get(n, 0.0) < MANUAL_OVERRIDE_GRACE or n == pid_slider:
+                if now - c.last_write.get(n, 0.0) < MANUAL_OVERRIDE_GRACE:
                     continue
                 actual = self._adapter.slider_value(n)
                 # a quantifier rounds machine readings to its step; smaller differences are not a takeover
