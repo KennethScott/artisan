@@ -163,6 +163,7 @@ class ControlState:
     watchdog_tripped: bool = False
     stopped: bool = False           # set by /stop until /release
     fallback_locked_at: float|None = None # when /stop or the watchdog applied the fallback
+    last_recording: bool|None = None # recording state seen by the last override check
     last_fallback_send: float|None = None
     last_seen: float = field(default_factory=time.monotonic)
     active_waits: int = 0
@@ -269,6 +270,18 @@ class WebAPI:
             c = self._control
             if c.override:
                 return
+            recording = self._adapter.is_recording()
+            if recording != c.last_recording:
+                if c.last_recording is not None:
+                    # a roast started or ended: what the API set before (e.g. in a test) no longer applies,
+                    # and alarms or the user may set things up for the new roast
+                    c.expected.clear()
+                    c.expected_sv = None
+                    c.sv_settle_range = None
+                    c.expected_pid = None
+                    c.expected_mode = None
+                    c.expected_shift = None
+                c.last_recording = recording
             reason = ''
             pid_slider = self._pid_driven_slider()
             if pid_slider is not None:

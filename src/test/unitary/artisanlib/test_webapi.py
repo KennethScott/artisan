@@ -622,6 +622,30 @@ async def test_heat_slider_expectation_dropped_once_pid_owns_it(adapter:FakeAdap
 
 
 @pytest.mark.asyncio
+async def test_expectations_cleared_when_a_roast_starts(adapter:FakeAdapter) -> None:
+    # seen 2026-11-22: a test left the burner expected at 0; at the next roast's CHARGE an alarm set 55
+    adapter.recording = False
+    api = WebAPI(adapter, WebAPIConfig(min_interval=0))
+    client = await make_client(api)
+    try:
+        assert (await client.post('/api/v1/slider', json={'slider': 3, 'value': 0})).status == 200
+        assert (await client.post('/api/v1/sv', json={'value': 446})).status == 200
+        _age_writes(api)
+        assert (await (await client.get('/api/v1/state')).json())['control']['override'] is False
+        adapter.recording = True # START, then CHARGE alarms
+        adapter.values[3] = 55
+        adapter.pid['sv'] = 338.0
+        assert (await (await client.get('/api/v1/state')).json())['control']['override'] is False
+        # expectations set during the roast are checked again
+        assert (await client.post('/api/v1/slider', json={'slider': 3, 'value': 60})).status == 200
+        _age_writes(api)
+        adapter.values[3] = 30
+        assert (await (await client.get('/api/v1/state')).json())['control']['override'] is True
+    finally:
+        await client.close()
+
+
+@pytest.mark.asyncio
 async def test_pid_mode_and_lookahead(adapter:FakeAdapter) -> None:
     client = await make_client(WebAPI(adapter, WebAPIConfig(min_interval=0)))
     try:
