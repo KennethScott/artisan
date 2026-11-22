@@ -165,6 +165,10 @@ SV not in manual mode, no background loaded, or slider driven by the PID · `422
 
 ### Examples
 
+Client tip (Windows): use `http.client`, `requests` or `curl` rather than Python's `urllib`. `urllib` always
+sends `Connection: close`, and on some Windows machines that makes many local requests fail at random with
+`ConnectionResetError` (WinError 10054). The bundled examples use `http.client`.
+
 Follow the roast, one line per event or 30 s:
 
 ```

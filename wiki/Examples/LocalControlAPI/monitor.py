@@ -10,17 +10,23 @@ usage: python monitor.py [--port 8081] [--token TOKEN] [--every 10]
 
 import argparse
 import json
+import http.client
 import time
-import urllib.request
+import urllib.parse
 from typing import Any
 
 
 def get(base: str, path: str, token: str) -> dict[str, Any]:
-    req = urllib.request.Request(base + path)
-    if token:
-        req.add_header('Authorization', f'Bearer {token}')
-    with urllib.request.urlopen(req, timeout=40) as r:
-        return json.loads(r.read())
+    # http.client rather than urllib: urllib always sends "Connection: close", which on some Windows
+    # machines makes local requests fail at random with WinError 10054
+    u = urllib.parse.urlsplit(base + path)
+    c = http.client.HTTPConnection(u.hostname, u.port or 80, timeout=40)
+    try:
+        c.request('GET', u.path + ('?' + u.query if u.query else ''),
+                  headers={'Authorization': f'Bearer {token}'} if token else {})
+        return json.loads(c.getresponse().read())
+    finally:
+        c.close()
 
 
 def mmss(t: float | None) -> str:

@@ -13,25 +13,28 @@ import argparse
 import json
 import os
 import sys
+import http.client
 import time
-import urllib.error
-import urllib.request
+import urllib.parse
 from typing import Any
 
 TOKEN = os.environ.get('ARTISAN_API_TOKEN', '')
 
 
 def call(base: str, path: str, body: dict[str, Any] | None = None, timeout: float = 40) -> dict[str, Any]:
-    req = urllib.request.Request(base + path, method='POST' if body is not None else 'GET',
-                                 data=json.dumps(body).encode() if body is not None else None,
-                                 headers={'Content-Type': 'application/json'})
+    # http.client rather than urllib: urllib always sends "Connection: close", which on some Windows
+    # machines makes local requests fail at random with WinError 10054
+    u = urllib.parse.urlsplit(base + path)
+    headers = {'Content-Type': 'application/json'}
     if TOKEN:
-        req.add_header('Authorization', f'Bearer {TOKEN}')
+        headers['Authorization'] = f'Bearer {TOKEN}'
+    c = http.client.HTTPConnection(u.hostname, u.port or 80, timeout=timeout)
     try:
-        with urllib.request.urlopen(req, timeout=timeout) as r:
-            return json.loads(r.read())
-    except urllib.error.HTTPError as e:
-        return json.loads(e.read() or b'{}')
+        c.request('POST' if body is not None else 'GET', u.path + ('?' + u.query if u.query else ''),
+                  body=json.dumps(body).encode() if body is not None else None, headers=headers)
+        return json.loads(c.getresponse().read() or b'{}')
+    finally:
+        c.close()
 
 
 def mmss(t: float | None) -> str:

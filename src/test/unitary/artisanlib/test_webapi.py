@@ -288,7 +288,7 @@ def test_stop_ends_pending_wait_cleanly(adapter:FakeAdapter, caplog:pytest.LogCa
     import json
     import socket
     import threading
-    import urllib.request
+    import http.client
     with socket.socket() as s: # a free port
         s.bind(('127.0.0.1', 0))
         port = s.getsockname()[1]
@@ -296,8 +296,13 @@ def test_stop_ends_pending_wait_cleanly(adapter:FakeAdapter, caplog:pytest.LogCa
     api.start()
     result:dict[str, Any] = {}
     def client() -> None:
-        with urllib.request.urlopen(f'http://127.0.0.1:{port}/api/v1/wait?timeout=30', timeout=10) as r:
-            result.update(json.loads(r.read()))
+        # http.client, not urllib: urllib's "Connection: close" makes Windows reset local connections at random
+        c = http.client.HTTPConnection('127.0.0.1', port, timeout=10)
+        try:
+            c.request('GET', '/api/v1/wait?timeout=30')
+            result.update(json.loads(c.getresponse().read()))
+        finally:
+            c.close()
     t = threading.Thread(target=client)
     t.start()
     deadline = time.monotonic() + 5
