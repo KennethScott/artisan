@@ -75,7 +75,9 @@ Reading is always allowed. Writing is guarded by these rules, all enforced insid
   part of the curve, e.g. before the background's CHARGE at charge temperature.
 * **Switching off is always allowed.** `POST /pid {"on": false}` and `POST /stop` are accepted even while locked.
 * **Emergency stop.** `POST /stop` switches the PID off, applies the *fallback* (by default the PID's heat slider
-  to its minimum) and locks all writes until `/release`.
+  to its minimum) and locks all writes until `/release`. The fallback is always sent, even if the slider
+  already shows the value, and while stopped it is re-sent every 3 s until the machine confirms it (or for 30 s
+  if the machine cannot report it), so a single lost command cannot leave the heat on.
 * **Watchdog** (optional). If the API has written something during a recording and then no request arrives for
   the configured time, the fallback is applied (optionally also PID off) and writes are locked. A pending
   `/wait` long-poll counts as alive.
@@ -142,7 +144,8 @@ SV not in manual mode, no background loaded, or slider driven by the PID · `422
   "background": {"loaded": true, "title": "Colombia washed v1", "charged": true,
                  "shift_temp": 5, "shift_time": 7, "unit": "F"},
   "control": {"override": false, "override_reason": "", "watchdog_armed": false, "watchdog_tripped": false,
-              "watchdog_timeout": 0.0, "stopped": false, "fallback": {"slider": 3, "value": 0}}
+              "watchdog_timeout": 0.0, "stopped": false,
+              "fallback": {"slider": 3, "value": 0, "machine_confirmed": true}}
 }
 ```
 
@@ -152,7 +155,12 @@ SV not in manual mode, no background loaded, or slider driven by the PID · `422
   following the background, `pid.sv` is the actual target.
 * `pid.kind`: `software` (Artisan's PID driving a slider), `modbus`, `s7`, `tc4`, `kaleido`. Fuji PIDs are reported
   as unavailable for now.
-* `control.fallback`: what `/stop` and the watchdog will set, or `null`.
+* `control.fallback`: what `/stop` and the watchdog will set, or `null`. `machine_confirmed` is `true` when the
+  machine reports that value back, `false` when it reports another one (the heat may still be on), `null` when
+  unknown (only Kaleido sliders can be confirmed so far).
+* `machine` (Kaleido only): the raw machine state `HS` (heating), `AH` (auto heating / PID), `HP` (heater power),
+  `FC` (fan), `RC` (drum); `-1` until reported. Note: in manual mode (PID off) the Kaleido only heats while BT is
+  below the PID's set value, whatever `HP` says; raise the SV before driving the heater slider directly.
 
 
 ### Examples
