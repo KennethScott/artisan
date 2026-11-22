@@ -874,6 +874,12 @@ async def test_pid_off_allowed_when_locked_on_refused(adapter:FakeAdapter) -> No
         await client.close()
 
 
+def _age_fallback_send(api:WebAPI, seconds:float) -> None:
+    c = api._control # pylint: disable=protected-access
+    if c.last_fallback_send is not None:
+        c.last_fallback_send -= seconds
+
+
 def _age_fallback(api:WebAPI, seconds:float) -> None:
     c = api._control # pylint: disable=protected-access
     assert c.last_fallback_send is not None and c.fallback_locked_at is not None
@@ -913,9 +919,27 @@ async def test_fallback_resent_until_machine_confirms(adapter:FakeAdapter) -> No
         assert api.fallback_resend_tick() is False
         state = await (await client.get('/api/v1/state')).json()
         assert state['control']['fallback']['machine_confirmed'] is True
-        # after release nothing is re-sent
+        # once confirmed, a later heat-up is the user's doing: not fought, even while still locked
         adapter.machine[3] = 100.0
+        _age_fallback_send(api, 5)
+        assert api.fallback_resend_tick() is False
+        # after release nothing is re-sent
         assert (await client.post('/api/v1/release')).status == 200
+        assert api.fallback_resend_tick() is False
+    finally:
+        await client.close()
+
+
+@pytest.mark.asyncio
+async def test_fallback_not_resent_while_pid_is_on(adapter:FakeAdapter) -> None:
+    adapter.values[3] = 100
+    adapter.machine[3] = 100.0
+    api = WebAPI(adapter, WebAPIConfig(min_interval=0, watchdog_slider=3, watchdog_value=0))
+    client = await make_client(api)
+    try:
+        assert (await client.post('/api/v1/stop')).status == 200
+        adapter.pid['active'] = True # user switched the PID on to preheat
+        _age_fallback(api, 5)
         assert api.fallback_resend_tick() is False
     finally:
         await client.close()

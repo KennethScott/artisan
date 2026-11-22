@@ -722,7 +722,9 @@ class WebAPI:
 
     def fallback_resend_tick(self) -> bool:
         """While stopped or tripped, re-sends the fallback value every FALLBACK_RESEND seconds until the
-        machine confirms it (or, if it cannot confirm, for FALLBACK_RESEND_UNCONFIRMED seconds).
+        machine confirms it once (or, if it cannot confirm, for FALLBACK_RESEND_UNCONFIRMED seconds).
+        Never re-sends while the PID is on, nor after the first confirmation (seen 2026-11-22: re-sending
+        Burner 0 fought the user's PID preheat while the API was still locked).
         Returns True if it re-sent. Exposed for tests."""
         with self._lock:
             c = self._control
@@ -735,8 +737,17 @@ class WebAPI:
         fb = self.fallback()
         if fb is None:
             return False
+        if self._adapter.pid_info().get('active'):
+            # someone switched the PID on: they are heating on purpose; never fight that
+            return False
         confirmed = self.fallback_confirmed()
-        if confirmed or (confirmed is None and locked_for > FALLBACK_RESEND_UNCONFIRMED):
+        if confirmed:
+            # the cut is in effect; after this, a different machine value is the user's doing (e.g. a manual
+            # heat-up while still locked), so stop re-sending for this lock
+            with self._lock:
+                self._control.fallback_locked_at = None
+            return False
+        if confirmed is None and locked_for > FALLBACK_RESEND_UNCONFIRMED:
             return False
         if confirmed is False:
             _log.warning('WebAPI: machine still reports %s for slider %s; re-sending fallback %s',
