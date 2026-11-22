@@ -24,6 +24,8 @@ class FakeAdapter:
         self.steps = [1, 1, 1, 1]
         self.tolerances = [1, 1, 1, 1]
         self.set_calls: list[tuple[int, int]] = []
+        self.set_flags: list[tuple[bool, bool]] = []
+        self.machine: dict[int, float] = {} # value the machine reports per slider (Kaleido); absent: unknown
         self.events: list[str] = []
         self.pid: dict[str, Any] = {'available': True, 'active': False, 'sv': None, 'sv_min': 0.0, 'sv_max': 446.0,
                                     'mode': 'manual', 'source': 'BT', 'kind': 'kaleido'}
@@ -52,9 +54,12 @@ class FakeAdapter:
         return self.tolerances[n]
     def heat_slider(self) -> int|None:
         return self.heat
-    def set_slider(self, n:int, value:int) -> None:
+    def set_slider(self, n:int, value:int, force:bool = False, record:bool = True) -> None:
         self.set_calls.append((n, value))
+        self.set_flags.append((force, record))
         self.values[n] = value # the real adapter moves the slider asynchronously in the GUI thread
+    def slider_machine_value(self, n:int) -> float|None:
+        return self.machine.get(n)
     def pid_info(self) -> dict[str, Any]:
         return dict(self.pid)
     def set_sv(self, value:float) -> None:
@@ -537,7 +542,7 @@ async def test_stop_auto_fallback_uses_pid_heat_slider_minimum(adapter:FakeAdapt
     client = await make_client(api)
     try:
         state = await (await client.get('/api/v1/state')).json()
-        assert state['control']['fallback'] == {'slider': 3, 'value': 10}
+        assert state['control']['fallback'] == {'slider': 3, 'value': 10, 'machine_confirmed': None}
         data = await (await client.post('/api/v1/stop')).json()
         assert data['actions'] == ['pid off', 'slider 3 = 10'] and 'warning' not in data
     finally:
@@ -840,6 +845,67 @@ async def test_pid_off_allowed_when_locked_on_refused(adapter:FakeAdapter) -> No
         await client.close()
 
 
+def _age_fallback(api:WebAPI, seconds:float) -> None:
+    c = api._control # pylint: disable=protected-access
+    assert c.last_fallback_send is not None and c.fallback_locked_at is not None
+    c.last_fallback_send -= seconds
+    c.fallback_locked_at -= seconds
+
+
+@pytest.mark.asyncio
+async def test_stop_forces_fallback_even_if_slider_already_shows_it(adapter:FakeAdapter) -> None:
+    # seen 2026-11-22 on the M2: the watchdog's HP 0 got lost; /stop saw the slider at 0 and sent nothing
+    adapter.values[3] = 0
+    api = WebAPI(adapter, WebAPIConfig(min_interval=0, watchdog_slider=3, watchdog_value=0))
+    client = await make_client(api)
+    try:
+        assert (await client.post('/api/v1/stop')).status == 200
+        assert adapter.set_calls == [(3, 0)] and adapter.set_flags == [(True, True)]
+    finally:
+        await client.close()
+
+
+@pytest.mark.asyncio
+async def test_fallback_resent_until_machine_confirms(adapter:FakeAdapter) -> None:
+    adapter.values[3] = 100
+    adapter.machine[3] = 100.0 # the machine never got the 0
+    api = WebAPI(adapter, WebAPIConfig(min_interval=0, watchdog_slider=3, watchdog_value=0))
+    client = await make_client(api)
+    try:
+        assert (await client.post('/api/v1/stop')).status == 200
+        state = await (await client.get('/api/v1/state')).json()
+        assert state['control']['fallback']['machine_confirmed'] is False
+        assert api.fallback_resend_tick() is False # too soon
+        _age_fallback(api, 5)
+        assert api.fallback_resend_tick() is True
+        assert adapter.set_calls[-1] == (3, 0) and adapter.set_flags[-1] == (True, False) # forced, not recorded
+        adapter.machine[3] = 0.0 # now confirmed
+        _age_fallback(api, 5)
+        assert api.fallback_resend_tick() is False
+        state = await (await client.get('/api/v1/state')).json()
+        assert state['control']['fallback']['machine_confirmed'] is True
+        # after release nothing is re-sent
+        adapter.machine[3] = 100.0
+        assert (await client.post('/api/v1/release')).status == 200
+        assert api.fallback_resend_tick() is False
+    finally:
+        await client.close()
+
+
+@pytest.mark.asyncio
+async def test_fallback_resent_for_a_while_if_machine_cannot_confirm(adapter:FakeAdapter) -> None:
+    api = WebAPI(adapter, WebAPIConfig(min_interval=0, watchdog_slider=3, watchdog_value=0))
+    client = await make_client(api)
+    try:
+        assert (await client.post('/api/v1/stop')).status == 200
+        _age_fallback(api, 5)
+        assert api.fallback_resend_tick() is True # unknown machine value: keep re-sending for a while
+        _age_fallback(api, 60)
+        assert api.fallback_resend_tick() is False # then stop
+    finally:
+        await client.close()
+
+
 @pytest.mark.asyncio
 async def test_watchdog_switches_pid_off_before_fallback(adapter:FakeAdapter) -> None:
     calls:list[str] = []
@@ -847,9 +913,9 @@ async def test_watchdog_switches_pid_off_before_fallback(adapter:FakeAdapter) ->
     def set_pid(on:bool) -> None:
         calls.append(f'pid {on}')
         orig_set_pid(on)
-    def set_slider(n:int, value:int) -> None:
+    def set_slider(n:int, value:int, force:bool = False, record:bool = True) -> None:
         calls.append(f'slider {n}={value}')
-        orig_set_slider(n, value)
+        orig_set_slider(n, value, force, record)
     adapter.set_pid = set_pid # type: ignore[method-assign]
     adapter.set_slider = set_slider # type: ignore[method-assign]
     api = WebAPI(adapter, WebAPIConfig(min_interval=0, watchdog_timeout=5, watchdog_slider=3, watchdog_value=0, watchdog_pid_off=True))
@@ -933,6 +999,20 @@ def test_app_adapter_heat_slider(aw:Mock) -> None:
     assert a.heat_slider() == 3
     aw.pidcontrol.pidPositiveTarget = 0
     assert a.heat_slider() is None
+
+
+def test_app_adapter_slider_machine_value(aw:Mock) -> None:
+    a = AppAdapter(aw)
+    aw.eventslidercommands = ['kaleido(FC,{})', 'kaleido(RC,{})', '', 'kaleido(HP,{})']
+    states = {'HP': 100, 'FC': -1}
+    aw.kaleido.get_state = states.get
+    assert a.slider_machine_value(3) == 100.0
+    assert a.slider_machine_value(0) is None # not reported yet
+    assert a.slider_machine_value(2) is None # no Kaleido command
+    aw.kaleido = None
+    assert a.slider_machine_value(3) is None
+    # the snapshot carries the raw machine state only with a Kaleido connected
+    assert 'machine' not in a.snapshot()
 
 
 def test_app_adapter_slider_step_and_tolerance(aw:Mock) -> None:

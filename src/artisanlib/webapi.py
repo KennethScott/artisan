@@ -58,6 +58,7 @@ Safety:
 """
 
 import math
+import re
 import time
 import asyncio
 import logging
@@ -93,6 +94,10 @@ MAX_BACKGROUND_TIME_SHIFT: Final[int] = 120 # seconds per request
 DEFAULT_MAX_TARGET_JUMP: Final[dict[str, float]] = {'F': 20.0, 'C': 11.0}
 FALLBACK_NONE: Final[int] = -1  # watchdog_slider: no fallback slider
 FALLBACK_AUTO: Final[int] = -2  # watchdog_slider: the PID's heat slider (positive target), set to its minimum
+# while stopped/tripped, the fallback value is re-sent this often until the machine confirms it, or for
+# FALLBACK_RESEND_UNCONFIRMED seconds if the machine does not report it (a single command can get lost)
+FALLBACK_RESEND: Final[float] = 3.0
+FALLBACK_RESEND_UNCONFIRMED: Final[float] = 30.0
 
 
 class ArtisanAdapter(Protocol):
@@ -106,7 +111,8 @@ class ArtisanAdapter(Protocol):
     def slider_step(self, n:int) -> int: ...
     def slider_tolerance(self, n:int) -> int: ...
     def heat_slider(self) -> int|None: ...
-    def set_slider(self, n:int, value:int) -> None: ...
+    def set_slider(self, n:int, value:int, force:bool = False, record:bool = True) -> None: ...
+    def slider_machine_value(self, n:int) -> float|None: ...
     def pid_info(self) -> dict[str, Any]: ...
     def set_sv(self, value:float) -> None: ...
     def set_pid(self, on:bool) -> None: ...
@@ -156,6 +162,8 @@ class ControlState:
     watchdog_armed: bool = False
     watchdog_tripped: bool = False
     stopped: bool = False           # set by /stop until /release
+    fallback_locked_at: float|None = None # when /stop or the watchdog applied the fallback
+    last_fallback_send: float|None = None
     last_seen: float = field(default_factory=time.monotonic)
     active_waits: int = 0
 
@@ -231,6 +239,7 @@ class WebAPI:
 
     def _control_info(self) -> dict[str, Any]:
         fallback = self.fallback()
+        confirmed = self.fallback_confirmed() if fallback is not None else None
         with self._lock:
             return {
                 'override': self._control.override,
@@ -239,7 +248,10 @@ class WebAPI:
                 'watchdog_tripped': self._control.watchdog_tripped,
                 'watchdog_timeout': self._config.watchdog_timeout,
                 'stopped': self._control.stopped,
-                'fallback': {'slider': fallback[0], 'value': fallback[1]} if fallback is not None else None,
+                # machine_confirmed: the machine reports the fallback value (True), another value (False),
+                # or does not report it (None); while stopped/tripped False means the heat may still be on
+                'fallback': {'slider': fallback[0], 'value': fallback[1], 'machine_confirmed': confirmed}
+                            if fallback is not None else None,
             }
 
     def _state(self) -> dict[str, Any]:
@@ -606,6 +618,7 @@ class WebAPI:
             self._control.override_reason = ''
             self._control.watchdog_tripped = False
             self._control.stopped = False
+            self._control.fallback_locked_at = None
             # re-baseline expectations against the current slider positions / PID state
             for n in list(self._control.expected):
                 self._control.expected[n] = self._adapter.slider_value(n)
@@ -657,6 +670,7 @@ class WebAPI:
         n, value = fallback
         c.expected[n] = value
         c.last_write[n] = now
+        c.fallback_locked_at = now
         return pid_off, n, value
 
     def fallback(self) -> tuple[int, int]|None:
@@ -677,13 +691,54 @@ class WebAPI:
         if pid_off:
             self._adapter.set_pid(False)
         if n >= 0:
-            self._adapter.set_slider(n, value)
+            # force: send even if the slider already shows the value (an earlier command may have been lost)
+            self._adapter.set_slider(n, value, force=True)
+            with self._lock:
+                self._control.last_fallback_send = time.monotonic()
+
+    def fallback_confirmed(self) -> bool|None:
+        """True if the machine confirmed the fallback value, False if it reports another value,
+        None if the machine does not report it (or there is no fallback)."""
+        fb = self.fallback()
+        if fb is None:
+            return None
+        actual = self._adapter.slider_machine_value(fb[0])
+        if actual is None:
+            return None
+        return abs(actual - fb[1]) < 0.5
+
+    def fallback_resend_tick(self) -> bool:
+        """While stopped or tripped, re-sends the fallback value every FALLBACK_RESEND seconds until the
+        machine confirms it (or, if it cannot confirm, for FALLBACK_RESEND_UNCONFIRMED seconds).
+        Returns True if it re-sent. Exposed for tests."""
+        with self._lock:
+            c = self._control
+            if not (c.stopped or c.watchdog_tripped) or c.last_fallback_send is None or c.fallback_locked_at is None:
+                return False
+            now = time.monotonic()
+            if now - c.last_fallback_send < FALLBACK_RESEND:
+                return False
+            locked_for = now - c.fallback_locked_at
+        fb = self.fallback()
+        if fb is None:
+            return False
+        confirmed = self.fallback_confirmed()
+        if confirmed or (confirmed is None and locked_for > FALLBACK_RESEND_UNCONFIRMED):
+            return False
+        if confirmed is False:
+            _log.warning('WebAPI: machine still reports %s for slider %s; re-sending fallback %s',
+                         self._adapter.slider_machine_value(fb[0]), fb[0], fb[1])
+        self._adapter.set_slider(fb[0], fb[1], force=True, record=False)
+        with self._lock:
+            self._control.last_fallback_send = time.monotonic()
+        return True
 
     async def _watchdog_loop(self) -> None:
         while True:
             await asyncio.sleep(1.0)
             try:
                 self.watchdog_tick()
+                self.fallback_resend_tick()
             except Exception as e: # pylint: disable=broad-except
                 _log.exception(e)
 
@@ -872,9 +927,21 @@ class AppAdapter:
     def event_signature(self) -> tuple[int, ...]:
         return tuple(self.aw.qmc.timeindex)
 
-    def set_slider(self, n:int, value:int) -> None:
-        # value, etype, record, fire_slider_action, force
-        self.aw.addEventSignal.emit(value, n, True, True, False)
+    def set_slider(self, n:int, value:int, force:bool = False, record:bool = True) -> None:
+        # value, etype, record, fire_slider_action, force (resend even if the slider already shows the value)
+        self.aw.addEventSignal.emit(value, n, record, True, force)
+
+    def slider_machine_value(self, n:int) -> float|None:
+        """The value the machine last confirmed for slider n, if its action is a Kaleido command
+        (e.g. kaleido(HP,{}) -> HP); None if unknown or not confirmable."""
+        kaleido = getattr(self.aw, 'kaleido', None)
+        if kaleido is None or not 0 <= n < len(self.aw.eventslidercommands):
+            return None
+        m = re.match(r'\s*kaleido\(\s*(\w+)\s*,', str(self.aw.eventslidercommands[n]))
+        if m is None:
+            return None
+        v = kaleido.get_state(m.group(1))
+        return float(v) if isinstance(v, (int, float)) and v != -1 else None
 
     def mark_event(self, name:str) -> None:
         qmc = self.aw.qmc
@@ -949,4 +1016,9 @@ class AppAdapter:
         ]
         state['pid'] = self.pid_info()
         state['background'] = self.background_info()
+        kaleido = getattr(aw, 'kaleido', None)
+        if kaleido is not None:
+            # raw machine state as last reported by the Kaleido: heating (HS), auto heating / PID (AH),
+            # heater power (HP), fan (FC), drum (RC); -1 if not reported yet
+            state['machine'] = {var: kaleido.get_state(var) for var in ('HS', 'AH', 'HP', 'FC', 'RC')}
         return state
