@@ -282,6 +282,16 @@ class WebAPI:
                     c.expected_mode = None
                     c.expected_shift = None
                 c.last_recording = recording
+            if recording and self._dropped():
+                # after DROP the user's DROP button / alarms take the machine (e.g. PID off): that is the normal
+                # end of the roast, not a takeover; forget what the API set so its own cleanup writes still work
+                c.expected.clear()
+                c.expected_sv = None
+                c.sv_settle_range = None
+                c.expected_pid = None
+                c.expected_mode = None
+                c.expected_shift = None
+                return
             reason = ''
             pid_slider = self._pid_driven_slider()
             if pid_slider is not None:

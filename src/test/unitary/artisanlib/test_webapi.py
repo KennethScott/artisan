@@ -335,6 +335,24 @@ async def test_watchdog_disarmed_after_drop(adapter:FakeAdapter) -> None:
 
 
 @pytest.mark.asyncio
+async def test_no_override_after_drop(adapter:FakeAdapter) -> None:
+    # 2026-12-12: Kenneth's DROP button switched the PID off; that locked the API before the client's DROP
+    # cleanup (Burner 0) could run
+    api = WebAPI(adapter, WebAPIConfig(min_interval=0))
+    client = await make_client(api)
+    try:
+        assert (await client.post('/api/v1/slider', json={'slider': 2, 'value': 70})).status == 200
+        _age_writes(api)
+        adapter.timeindex[6] = 300 # DROP marked
+        adapter.values[2] = 55 # the DROP button's action changes what the API set
+        state = await (await client.get('/api/v1/state')).json()
+        assert state['control']['override'] is False
+        assert (await client.post('/api/v1/slider', json={'slider': 2, 'value': 0})).status == 200
+    finally:
+        await client.close()
+
+
+@pytest.mark.asyncio
 async def test_watchdog_trip_cleared_when_roast_ends(adapter:FakeAdapter) -> None:
     api = WebAPI(adapter, WebAPIConfig(min_interval=0, watchdog_timeout=5, watchdog_slider=2, watchdog_value=0))
     client = await make_client(api)
