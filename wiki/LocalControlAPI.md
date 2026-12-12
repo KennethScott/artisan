@@ -80,7 +80,9 @@ Reading is always allowed. Writing is guarded by these rules, all enforced insid
   if the machine cannot report it), so a single lost command cannot leave the heat on.
 * **Watchdog** (optional). If the API has written something during a recording and then no request arrives for
   the configured time, the fallback is applied (optionally also PID off) and writes are locked. A pending
-  `/wait` long-poll counts as alive.
+  `/wait` long-poll counts as alive. The watchdog stands down once DROP is marked (a client may exit at DROP
+  while the cooling is still recorded), and a watchdog lock is cleared when the recording ends, so it never
+  carries over into the next roast. A `/stop` lock always needs `/release`.
 
 Machine-specific switches that are not sliders or PID functions (e.g. a heating on/off button) are deliberately
 not reachable through the API; they stay manual.

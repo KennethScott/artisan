@@ -316,6 +316,57 @@ def test_stop_ends_pending_wait_cleanly(adapter:FakeAdapter, caplog:pytest.LogCa
     assert not [r for r in caplog.records if r.levelname == 'ERROR']
 
 
+@pytest.mark.asyncio
+async def test_watchdog_disarmed_after_drop(adapter:FakeAdapter) -> None:
+    # 2026-12-12: the controller exited at DROP while Artisan kept recording the cooling; 30 s later the
+    # watchdog tripped and the trip locked the API into the next roast
+    api = WebAPI(adapter, WebAPIConfig(min_interval=0, watchdog_timeout=5, watchdog_slider=2, watchdog_value=0))
+    client = await make_client(api)
+    try:
+        assert (await client.post('/api/v1/slider', json={'slider': 2, 'value': 70})).status == 200
+        adapter.timeindex[6] = 300 # DROP marked
+        assert (await client.post('/api/v1/slider', json={'slider': 2, 'value': 0})).status == 200 # heat off at DROP
+        api._control.last_seen = time.monotonic() - 10 # pylint: disable=protected-access
+        assert api.watchdog_tick() is False
+        assert api._control.watchdog_armed is False # pylint: disable=protected-access
+        assert api._control.watchdog_tripped is False # pylint: disable=protected-access
+    finally:
+        await client.close()
+
+
+@pytest.mark.asyncio
+async def test_watchdog_trip_cleared_when_roast_ends(adapter:FakeAdapter) -> None:
+    api = WebAPI(adapter, WebAPIConfig(min_interval=0, watchdog_timeout=5, watchdog_slider=2, watchdog_value=0))
+    client = await make_client(api)
+    try:
+        assert (await client.post('/api/v1/slider', json={'slider': 2, 'value': 70})).status == 200
+        api._control.last_seen = time.monotonic() - 10 # pylint: disable=protected-access
+        assert api.watchdog_tick() is True
+        assert api.watchdog_tick() is False
+        assert api._control.watchdog_tripped is True # pylint: disable=protected-access: still recording, stays locked
+        adapter.recording = False # roast ended (OFF)
+        api.watchdog_tick()
+        assert api._control.watchdog_tripped is False # pylint: disable=protected-access
+        adapter.recording = True # next roast: writes accepted without /release
+        assert (await client.post('/api/v1/slider', json={'slider': 2, 'value': 50})).status == 200
+    finally:
+        await client.close()
+
+
+@pytest.mark.asyncio
+async def test_stop_not_cleared_when_roast_ends(adapter:FakeAdapter) -> None:
+    api = WebAPI(adapter, WebAPIConfig(min_interval=0, watchdog_timeout=5, watchdog_slider=2, watchdog_value=0))
+    client = await make_client(api)
+    try:
+        assert (await client.post('/api/v1/stop')).status == 200
+        adapter.recording = False
+        api.watchdog_tick()
+        adapter.recording = True
+        assert (await client.post('/api/v1/slider', json={'slider': 2, 'value': 50})).status == 409
+    finally:
+        await client.close()
+
+
 def test_watchdog_not_armed_without_recording(adapter:FakeAdapter) -> None:
     api = WebAPI(adapter, WebAPIConfig(watchdog_timeout=1))
     api._control.last_seen = time.monotonic() - 10 # pylint: disable=protected-access

@@ -362,9 +362,14 @@ class WebAPI:
     def _too_soon(self, last:float|None, now:float) -> bool:
         return self._config.min_interval > 0 and last is not None and now - last < self._config.min_interval
 
+    def _dropped(self) -> bool:
+        """True once DROP is marked in the current roast (the beans are out; cooling may still be recorded)."""
+        sig = self._adapter.event_signature()
+        return len(sig) > 6 and sig[6] > 0
+
     def _arm_watchdog(self) -> None:
         """Call with self._lock held after a successful write."""
-        if self._adapter.is_recording():
+        if self._adapter.is_recording() and not self._dropped():
             self._control.watchdog_armed = self._config.watchdog_timeout > 0
 
     @staticmethod
@@ -656,9 +661,18 @@ class WebAPI:
         """Checks the watchdog; returns True if it tripped on this tick. Exposed for tests."""
         with self._lock:
             c = self._control
+            recording = self._adapter.is_recording()
+            if c.watchdog_tripped and not c.stopped and not recording:
+                # the roast it guarded has ended and its fallback was applied: a trip must not carry over
+                # into the next roast (an explicit /stop still needs /release)
+                c.watchdog_tripped = False
+                c.fallback_locked_at = None
+                _log.info('WebAPI watchdog trip cleared: roast ended')
+                return False
             if not c.watchdog_armed or c.watchdog_tripped or c.active_waits > 0 or self._config.watchdog_timeout <= 0:
                 return False
-            if not self._adapter.is_recording():
+            if not recording or self._dropped():
+                # nothing to guard after DROP: a client that exits at DROP must not trip it during cooling
                 c.watchdog_armed = False
                 return False
             if time.monotonic() - c.last_seen < self._config.watchdog_timeout:
