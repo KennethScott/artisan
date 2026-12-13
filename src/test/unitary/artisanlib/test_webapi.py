@@ -436,6 +436,67 @@ async def test_override_tolerates_quantifier_rounding(adapter:FakeAdapter) -> No
 
 
 @pytest.mark.asyncio
+async def test_fan_takeover_only_locks_the_fan(adapter:FakeAdapter) -> None:
+    # 2026-12-12: Kenneth adjusts Air by hand while a client drives the heat; that must not stop the heat control
+    adapter.heat = 3
+    api = WebAPI(adapter, WebAPIConfig(min_interval=0))
+    client = await make_client(api)
+    try:
+        assert (await client.post('/api/v1/slider', json={'slider': 0, 'value': 20})).status == 200
+        assert (await client.post('/api/v1/sv', json={'value': 300})).status == 200
+        _age_writes(api)
+        adapter.values[0] = 35 # the user moves the fan
+        state = await (await client.get('/api/v1/state')).json()
+        assert state['control']['override'] is False
+        assert state['control']['manual_sliders'] == [0]
+        assert (await client.post('/api/v1/slider', json={'slider': 0, 'value': 25})).status == 409 # fan is theirs
+        assert adapter.values[0] == 35
+        assert (await client.post('/api/v1/sv', json={'value': 310})).status == 200 # heat control continues
+        assert (await client.post('/api/v1/slider', json={'slider': 3, 'value': 50})).status == 200
+        assert (await client.post('/api/v1/release')).status == 200
+        assert (await client.post('/api/v1/slider', json={'slider': 0, 'value': 25})).status == 200 # handed back
+    finally:
+        await client.close()
+
+
+@pytest.mark.asyncio
+async def test_heat_takeover_still_locks_everything(adapter:FakeAdapter) -> None:
+    adapter.heat = 3
+    api = WebAPI(adapter, WebAPIConfig(min_interval=0))
+    client = await make_client(api)
+    try:
+        assert (await client.post('/api/v1/slider', json={'slider': 3, 'value': 50})).status == 200
+        _age_writes(api)
+        adapter.values[3] = 80 # the user takes the heat
+        state = await (await client.get('/api/v1/state')).json()
+        assert state['control']['override'] is True
+        assert (await client.post('/api/v1/slider', json={'slider': 0, 'value': 25})).status == 409
+        assert (await client.post('/api/v1/sv', json={'value': 310})).status == 409
+    finally:
+        await client.close()
+
+
+@pytest.mark.asyncio
+async def test_manual_sliders_forgotten_when_a_roast_starts(adapter:FakeAdapter) -> None:
+    adapter.heat = 3
+    api = WebAPI(adapter, WebAPIConfig(min_interval=0))
+    client = await make_client(api)
+    try:
+        assert (await client.post('/api/v1/slider', json={'slider': 0, 'value': 20})).status == 200
+        _age_writes(api)
+        adapter.values[0] = 35
+        assert (await (await client.get('/api/v1/state')).json())['control']['manual_sliders'] == [0]
+        adapter.recording = False
+        await client.get('/api/v1/state')
+        adapter.recording = True # next roast
+        state = await (await client.get('/api/v1/state')).json()
+        assert state['control']['manual_sliders'] == []
+        assert (await client.post('/api/v1/slider', json={'slider': 0, 'value': 25})).status == 200
+    finally:
+        await client.close()
+
+
+@pytest.mark.asyncio
 async def test_sv_sets_and_clamps(adapter:FakeAdapter) -> None:
     client = await make_client(WebAPI(adapter, WebAPIConfig(min_interval=0)))
     try:

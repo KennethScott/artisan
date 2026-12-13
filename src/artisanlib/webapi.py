@@ -159,6 +159,9 @@ class ControlState:
     align_changed: float|None = None
     override: bool = False
     override_reason: str = ''
+    # sliders the user took over that are not the heat slider (e.g. the fan): only writes to these are refused,
+    # the client keeps control of the rest (heat, SV, PID); a heat/SV/PID takeover still locks everything
+    manual_sliders: set[int] = field(default_factory=set)
     watchdog_armed: bool = False
     watchdog_tripped: bool = False
     stopped: bool = False           # set by /stop until /release
@@ -245,6 +248,7 @@ class WebAPI:
             return {
                 'override': self._control.override,
                 'override_reason': self._control.override_reason,
+                'manual_sliders': sorted(self._control.manual_sliders),
                 'watchdog_armed': self._control.watchdog_armed,
                 'watchdog_tripped': self._control.watchdog_tripped,
                 'watchdog_timeout': self._config.watchdog_timeout,
@@ -275,22 +279,12 @@ class WebAPI:
                 if c.last_recording is not None:
                     # a roast started or ended: what the API set before (e.g. in a test) no longer applies,
                     # and alarms or the user may set things up for the new roast
-                    c.expected.clear()
-                    c.expected_sv = None
-                    c.sv_settle_range = None
-                    c.expected_pid = None
-                    c.expected_mode = None
-                    c.expected_shift = None
+                    self._forget_expectations()
                 c.last_recording = recording
             if recording and self._dropped():
                 # after DROP the user's DROP button / alarms take the machine (e.g. PID off): that is the normal
                 # end of the roast, not a takeover; forget what the API set so its own cleanup writes still work
-                c.expected.clear()
-                c.expected_sv = None
-                c.sv_settle_range = None
-                c.expected_pid = None
-                c.expected_mode = None
-                c.expected_shift = None
+                self._forget_expectations()
                 return
             reason = ''
             pid_slider = self._pid_driven_slider()
@@ -298,12 +292,20 @@ class WebAPI:
                 # the PID owns its heat slider now; whatever the API set (or a release recorded) there
                 # before is stale and would be mistaken for a takeover once the PID lets go of it
                 c.expected.pop(pid_slider, None)
-            for n, expected in c.expected.items():
+            heat = self._adapter.heat_slider()
+            for n, expected in list(c.expected.items()):
                 if now - c.last_write.get(n, 0.0) < MANUAL_OVERRIDE_GRACE:
                     continue
                 actual = self._adapter.slider_value(n)
                 # a quantifier rounds machine readings to its step; smaller differences are not a takeover
                 if abs(actual - expected) >= self._adapter.slider_tolerance(n):
+                    if heat is not None and n != heat:
+                        # a slider known not to be the heat (e.g. the fan): the user takes just that one.
+                        # Without a configured heat slider any takeover still locks everything.
+                        c.manual_sliders.add(n)
+                        del c.expected[n]
+                        _log.info('WebAPI: slider %s taken over manually (%s -> %s); the API leaves it alone', n, expected, actual)
+                        continue
                     reason = f'slider {n} moved externally ({expected} -> {actual})'
                     break
             if not reason and (c.expected_sv is not None or c.expected_pid is not None):
@@ -351,6 +353,17 @@ class WebAPI:
                 c.override = True
                 c.override_reason = reason
                 _log.info('WebAPI manual override: %s', reason)
+
+    def _forget_expectations(self) -> None:
+        """Forget everything the API set (and which sliders the user took). Call with self._lock held."""
+        c = self._control
+        c.expected.clear()
+        c.expected_sv = None
+        c.sv_settle_range = None
+        c.expected_pid = None
+        c.expected_mode = None
+        c.expected_shift = None
+        c.manual_sliders.clear()
 
     def _pid_driven_slider(self) -> int|None:
         """The heat slider while the PID is active (the PID moves it), else None."""
@@ -462,6 +475,8 @@ class WebAPI:
             locked = self._write_lock_error()
             if locked is not None:
                 return locked
+            if n in self._control.manual_sliders:
+                return self._error(409, f'slider {n} was taken over manually; POST /api/v1/release to hand it back')
             if self._too_soon(self._control.last_write.get(n), now):
                 return self._error(429, f'slider {n} written less than {self._config.min_interval}s ago')
             current = self._adapter.slider_value(n)
@@ -644,6 +659,7 @@ class WebAPI:
         with self._lock:
             self._control.override = False
             self._control.override_reason = ''
+            self._control.manual_sliders.clear()
             self._control.watchdog_tripped = False
             self._control.stopped = False
             self._control.fallback_locked_at = None
