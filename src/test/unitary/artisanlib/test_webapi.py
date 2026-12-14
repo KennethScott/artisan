@@ -436,8 +436,9 @@ async def test_override_tolerates_quantifier_rounding(adapter:FakeAdapter) -> No
 
 
 @pytest.mark.asyncio
-async def test_fan_takeover_only_locks_the_fan(adapter:FakeAdapter) -> None:
-    # 2026-12-12: Kenneth adjusts Air by hand while a client drives the heat; that must not stop the heat control
+async def test_fan_hand_move_locks_nothing(adapter:FakeAdapter) -> None:
+    # 2026-12-13: Kenneth nudges Air by hand while a client drives Air and heat; the client must see his value and
+    # keep adjusting from it (no lock, no refusal), and the heat control continues
     adapter.heat = 3
     api = WebAPI(adapter, WebAPIConfig(min_interval=0))
     client = await make_client(api)
@@ -448,13 +449,13 @@ async def test_fan_takeover_only_locks_the_fan(adapter:FakeAdapter) -> None:
         adapter.values[0] = 35 # the user moves the fan
         state = await (await client.get('/api/v1/state')).json()
         assert state['control']['override'] is False
-        assert state['control']['manual_sliders'] == [0]
-        assert (await client.post('/api/v1/slider', json={'slider': 0, 'value': 25})).status == 409 # fan is theirs
-        assert adapter.values[0] == 35
+        assert state['control']['manual_sliders'] == [0] # reported, so the client can build on it
+        assert (await client.post('/api/v1/slider', json={'slider': 0, 'value': 40})).status == 200
+        assert adapter.values[0] == 40
+        state = await (await client.get('/api/v1/state')).json()
+        assert state['control']['manual_sliders'] == [] # the client's write clears the hand-move flag
         assert (await client.post('/api/v1/sv', json={'value': 310})).status == 200 # heat control continues
         assert (await client.post('/api/v1/slider', json={'slider': 3, 'value': 50})).status == 200
-        assert (await client.post('/api/v1/release')).status == 200
-        assert (await client.post('/api/v1/slider', json={'slider': 0, 'value': 25})).status == 200 # handed back
     finally:
         await client.close()
 

@@ -159,8 +159,9 @@ class ControlState:
     align_changed: float|None = None
     override: bool = False
     override_reason: str = ''
-    # sliders the user took over that are not the heat slider (e.g. the fan): only writes to these are refused,
-    # the client keeps control of the rest (heat, SV, PID); a heat/SV/PID takeover still locks everything
+    # sliders that are not the heat slider (e.g. the fan) the user moved by hand since the client last wrote them.
+    # A hand move there is not a takeover: nothing is locked or refused, the client sees the user's value and keeps
+    # adjusting from it (its next write removes the slider from this set). A heat/SV/PID takeover still locks everything
     manual_sliders: set[int] = field(default_factory=set)
     watchdog_armed: bool = False
     watchdog_tripped: bool = False
@@ -300,11 +301,12 @@ class WebAPI:
                 # a quantifier rounds machine readings to its step; smaller differences are not a takeover
                 if abs(actual - expected) >= self._adapter.slider_tolerance(n):
                     if heat is not None and n != heat:
-                        # a slider known not to be the heat (e.g. the fan): the user takes just that one.
+                        # a slider known not to be the heat (e.g. the fan): a hand move is a correction the client
+                        # builds on, not a takeover; report it, lock nothing.
                         # Without a configured heat slider any takeover still locks everything.
                         c.manual_sliders.add(n)
                         del c.expected[n]
-                        _log.info('WebAPI: slider %s taken over manually (%s -> %s); the API leaves it alone', n, expected, actual)
+                        _log.info('WebAPI: slider %s moved by hand (%s -> %s); no lock', n, expected, actual)
                         continue
                     reason = f'slider {n} moved externally ({expected} -> {actual})'
                     break
@@ -475,14 +477,13 @@ class WebAPI:
             locked = self._write_lock_error()
             if locked is not None:
                 return locked
-            if n in self._control.manual_sliders:
-                return self._error(409, f'slider {n} was taken over manually; POST /api/v1/release to hand it back')
             if self._too_soon(self._control.last_write.get(n), now):
                 return self._error(429, f'slider {n} written less than {self._config.min_interval}s ago')
             current = self._adapter.slider_value(n)
             if 0 < self._config.max_step < abs(target - current):
                 return self._error(422, f'step {abs(target - current)} exceeds max_step {self._config.max_step}')
             self._control.expected[n] = target
+            self._control.manual_sliders.discard(n)
             self._control.last_write[n] = now
             self._arm_watchdog()
         self._adapter.set_slider(n, target)

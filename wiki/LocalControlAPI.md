@@ -59,10 +59,11 @@ Reading is always allowed. Writing is guarded by these rules, all enforced insid
 * **Manual override lock.** After the API has set something (a slider, the SV, the PID state or mode, the
   background position), a change by anything else locks all writes: the user moving it in the UI, an alarm, a
   quantifier following a value the machine reports, a ramp/soak program. Writes return `409` until
-  `POST /release`. Exception: when the PID's heat slider is configured, taking over any *other* slider (e.g. the
-  fan) hands only that slider to the user: it is listed in `control.manual_sliders`, writes to it return `409`, and
-  the client keeps control of the heat, SV and PID. A takeover of the heat, SV, PID or background still locks
-  everything. `/release`, and the start or end of a recording, hand the sliders back. Changes after DROP are the
+  `POST /release`. Exception: when the PID's heat slider is configured, a hand move of any *other* slider (e.g. the
+  fan) locks nothing: the slider is listed in `control.manual_sliders` so the client can see the user's value and
+  continue from it, writes to it are still accepted (a write removes it from the list), and the client keeps control
+  of the heat, SV and PID. A takeover of the heat, SV, PID or background still locks everything. `/release`, and
+  the start or end of a recording, clear the list. Changes after DROP are the
   end of the roast and never count as a takeover. Small differences caused by rounding are ignored (one quantifier step for sliders, 0.5° for
   the SV; 3 °F / 1.5 °C for the Kaleido, which keeps its target in whole °C). Two things Artisan or the machine
   does by itself are not taken as a takeover:
