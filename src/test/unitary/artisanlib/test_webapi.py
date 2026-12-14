@@ -1263,3 +1263,46 @@ def test_app_adapter_writes(aw:Mock) -> None:
     aw.pidLookaheadSignal.emit.assert_called_once_with(6)
     a.shift_background(-5, 30)
     assert aw.qmc.moveBackgroundSignal.emit.call_args_list == [(('down', 5),), (('right', 30),)]
+
+
+@pytest.mark.asyncio
+async def test_user_slider_touch_reported_without_lock(adapter:FakeAdapter) -> None:
+    # 2026-12-13: Kenneth wants to nudge the Burner while a client steers the PID's SV; the PID moves the heat
+    # slider all the time, so his touch is reported separately (from Artisan's UI) and must never lock
+    adapter.heat = 3
+    api = WebAPI(adapter, WebAPIConfig(min_interval=0))
+    client = await make_client(api)
+    try:
+        assert (await client.post('/api/v1/sv', json={'value': 300})).status == 200
+        assert (await client.post('/api/v1/pid', json={'on': True})).status == 200
+        _age_writes(api)
+        state = await (await client.get('/api/v1/state')).json()
+        assert state['control']['hand_moves'] == {}
+        adapter.values[3] = 70 # the user drags the Burner (the PID will overwrite it)
+        api.note_user_slider(3, 70)
+        api.note_user_slider(3, 75)
+        state = await (await client.get('/api/v1/state')).json()
+        assert state['control']['override'] is False
+        assert state['control']['hand_moves'] == {'3': {'value': 75, 'seq': 2}}
+        assert (await client.post('/api/v1/sv', json={'value': 305})).status == 200 # the client carries on
+    finally:
+        await client.close()
+
+
+@pytest.mark.asyncio
+async def test_user_slider_touches_forgotten_when_a_roast_starts(adapter:FakeAdapter) -> None:
+    api = WebAPI(adapter, WebAPIConfig(min_interval=0))
+    client = await make_client(api)
+    try:
+        adapter.recording = False
+        await client.get('/api/v1/state')
+        api.note_user_slider(0, 40)
+        assert (await (await client.get('/api/v1/state')).json())['control']['hand_moves'] == {'0': {'value': 40, 'seq': 1}}
+        adapter.recording = True
+        state = await (await client.get('/api/v1/state')).json()
+        assert state['control']['hand_moves'] == {}
+        api.note_user_slider(0, 45)
+        state = await (await client.get('/api/v1/state')).json()
+        assert state['control']['hand_moves'] == {'0': {'value': 45, 'seq': 2}} # seq keeps counting
+    finally:
+        await client.close()

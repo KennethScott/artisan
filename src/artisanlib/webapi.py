@@ -163,6 +163,11 @@ class ControlState:
     # A hand move there is not a takeover: nothing is locked or refused, the client sees the user's value and keeps
     # adjusting from it (its next write removes the slider from this set). A heat/SV/PID takeover still locks everything
     manual_sliders: set[int] = field(default_factory=set)
+    # sliders the user set in Artisan's UI (drag released / value typed), as {slider: (value, seq)}. Unlike the
+    # slider values this tells a user's touch apart from a PID or quantifier moving the slider, e.g. the heat slider
+    # while the PID drives it. seq grows with every touch, so a client sees each one. Reported, never locks.
+    hand_moves: dict[int, tuple[int, int]] = field(default_factory=dict)
+    hand_seq: int = 0
     watchdog_armed: bool = False
     watchdog_tripped: bool = False
     stopped: bool = False           # set by /stop until /release
@@ -250,6 +255,7 @@ class WebAPI:
                 'override': self._control.override,
                 'override_reason': self._control.override_reason,
                 'manual_sliders': sorted(self._control.manual_sliders),
+                'hand_moves': {str(n): {'value': v, 'seq': q} for n, (v, q) in sorted(self._control.hand_moves.items())},
                 'watchdog_armed': self._control.watchdog_armed,
                 'watchdog_tripped': self._control.watchdog_tripped,
                 'watchdog_timeout': self._config.watchdog_timeout,
@@ -366,6 +372,14 @@ class WebAPI:
         c.expected_mode = None
         c.expected_shift = None
         c.manual_sliders.clear()
+        c.hand_moves.clear()
+
+    def note_user_slider(self, n:int, value:int) -> None:
+        """Called by Artisan when the user sets slider n in the UI (drag released or value typed)."""
+        with self._lock:
+            c = self._control
+            c.hand_seq += 1
+            c.hand_moves[n] = (int(value), c.hand_seq)
 
     def _pid_driven_slider(self) -> int|None:
         """The heat slider while the PID is active (the PID moves it), else None."""

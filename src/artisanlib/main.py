@@ -8580,6 +8580,13 @@ class ApplicationWindow(QMainWindow):
                 if updateLCD or (self.eventslidercoarse[3] and sv4 != self.slider4.value()):
                     self.moveslider(3,sv4,forceLCDupdate=True) # move slider if need and update slider LCD
                 self.recordsliderevent(n)
+        if force and self.webapi_server is not None and 0 <= n < 4:
+            # only the UI calls this with force (drag released, value typed): tell the local control API the user
+            # touched slider n, which it cannot tell apart from a PID/quantifier move by the slider value alone
+            try:
+                self.webapi_server.note_user_slider(n, self.eventslidervalues[n])
+            except Exception as e: # pylint: disable=broad-except
+                _log.exception(e)
         return False
 
     # n=0 : slider1; n=1 : slider2; n=2 : slider3; n=3 : slider4
