@@ -63,7 +63,10 @@ Reading is always allowed. Writing is guarded by these rules, all enforced insid
   fan) locks nothing: the slider is listed in `control.manual_sliders` so the client can see the user's value and
   continue from it, writes to it are still accepted (a write removes it from the list), and the client keeps control
   of the heat, SV and PID. A takeover of the heat, SV, PID or background still locks everything. `/release`, and
-  the start or end of a recording, clear the list. Changes after DROP are the
+  the start or end of a recording, clear the list.
+  `control.hand_moves` (`{"<slider>": {"value": v, "seq": n}}`) lists the sliders the user set in Artisan's UI
+  (drag released or value typed), including the heat slider while the PID drives it, where the slider value
+  alone cannot show a touch. `seq` grows with every touch. Reported only, never locks. Changes after DROP are the
   end of the roast and never count as a takeover. Small differences caused by rounding are ignored (one quantifier step for sliders, 0.5° for
   the SV; 3 °F / 1.5 °C for the Kaleido, which keeps its target in whole °C). Two things Artisan or the machine
   does by itself are not taken as a takeover:
