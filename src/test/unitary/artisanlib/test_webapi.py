@@ -1348,3 +1348,60 @@ async def test_heat_touch_switching_pid_off_does_not_lock(adapter:FakeAdapter) -
         assert adapter.pid['active'] is True
     finally:
         await client.close()
+
+
+@pytest.mark.asyncio
+async def test_sv_uncap_allowed_after_takeover_with_pid_off(adapter:FakeAdapter) -> None:
+    # 2026-12-13 #32: the PID was switched off externally (lock) and the client could not lift the SV, so the M2's
+    # manual-heat cap (heat only while BT < SV) killed the heat. Lifting SV to sv_max with the PID off is allowed.
+    api = WebAPI(adapter, WebAPIConfig(min_interval=0, max_sv_step=20))
+    client = await make_client(api)
+    try:
+        assert (await client.post('/api/v1/sv', json={'value': 351})).status == 200
+        assert (await client.post('/api/v1/pid', json={'on': True})).status == 200
+        _age_writes(api)
+        adapter.pid['active'] = False # switched off by the user
+        state = await (await client.get('/api/v1/state')).json()
+        assert state['control']['override'] is True
+        assert (await client.post('/api/v1/sv', json={'value': 360})).status == 409 # an ordinary move stays locked
+        assert (await client.post('/api/v1/sv', json={'value': 446})).status == 200 # the uncap goes through
+        assert adapter.pid['sv'] == 446
+        adapter.pid['active'] = True
+        assert (await client.post('/api/v1/sv', json={'value': 446})).status == 409 # never while the PID runs
+    finally:
+        await client.close()
+
+
+@pytest.mark.asyncio
+async def test_sv_uncap_refused_while_stopped(adapter:FakeAdapter) -> None:
+    api = WebAPI(adapter, WebAPIConfig(min_interval=0))
+    client = await make_client(api)
+    try:
+        assert (await client.post('/api/v1/stop')).status == 200
+        assert (await client.post('/api/v1/sv', json={'value': 446})).status == 409
+    finally:
+        await client.close()
+
+
+@pytest.mark.asyncio
+async def test_takeover_and_uncap_stand_the_watchdog_down(adapter:FakeAdapter) -> None:
+    # 2026-12-13 #32: after the controller handed over, the watchdog tripped and set the heat to 0 while Kenneth
+    # roasted by hand. A takeover or a hand-over (SV lifted to max with the PID off) must disarm it.
+    adapter.heat = 3
+    api = WebAPI(adapter, WebAPIConfig(min_interval=0, watchdog_timeout=30))
+    client = await make_client(api)
+    try:
+        assert (await client.post('/api/v1/sv', json={'value': 351})).status == 200
+        assert (await client.post('/api/v1/pid', json={'on': True})).status == 200
+        assert api._control.watchdog_armed is True
+        _age_writes(api)
+        adapter.pid['active'] = False # the user switches the PID off: takeover
+        await client.get('/api/v1/state')
+        assert api._control.override is True
+        assert api._control.watchdog_armed is False
+        assert (await client.post('/api/v1/sv', json={'value': 446})).status == 200
+        assert api._control.watchdog_armed is False
+        api._control.last_seen -= 100
+        assert api.watchdog_tick() is False
+    finally:
+        await client.close()

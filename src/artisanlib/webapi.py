@@ -363,6 +363,9 @@ class WebAPI:
             if reason:
                 c.override = True
                 c.override_reason = reason
+                # the user has the machine now: a client going quiet is expected, and a watchdog fallback (e.g. heat
+                # to 0) would undo what the user is doing (2026-12-13 #32: tripped while Kenneth heated by hand)
+                c.watchdog_armed = False
                 _log.info('WebAPI manual override: %s', reason)
 
     def _forget_expectations(self) -> None:
@@ -540,21 +543,30 @@ class WebAPI:
         self._check_manual_override()
         now = time.monotonic()
         target = round(min(max(float(value), float(pid['sv_min'])), float(pid['sv_max'])), 1)
+        # Lifting the SV to its maximum while the PID is off only removes a cap: some machines (Kaleido) run manual
+        # heat only while BT < SV. A client handing the heat back to the user must be able to do that even after a
+        # takeover locked it out (2026-12-13: SV 351 < BT 359 after the PID was switched off -> no heat before FC).
+        uncap = target >= float(pid['sv_max']) and not pid.get('active')
         with self._lock:
             locked = self._write_lock_error()
-            if locked is not None:
+            if locked is not None and not (uncap and not self._control.stopped and not self._control.watchdog_tripped):
                 return locked
             if self._too_soon(self._control.last_sv_write, now):
                 return self._error(429, f'SV written less than {self._config.min_interval}s ago')
             current = pid.get('sv')
-            if self._config.max_sv_step > 0 and current is not None and abs(target - current) > self._config.max_sv_step:
+            if (not uncap and self._config.max_sv_step > 0 and current is not None
+                    and abs(target - current) > self._config.max_sv_step):
                 return self._error(422, f'SV step {abs(target - current):.1f} exceeds max_sv_step {self._config.max_sv_step}')
             self._control.expected_sv = target
             self._control.last_sv_write = now
             slack = SV_SETTLE_SLACK * float(pid.get('sv_tolerance', SV_TOLERANCE))
             low, high = (target, target) if current is None else (min(target, current), max(target, current))
             self._control.sv_settle_range = (low - slack, high + slack)
-            self._arm_watchdog()
+            if uncap:
+                # lifting the cap with the PID off is how a client hands the heat to the user: stand the watchdog down
+                self._control.watchdog_armed = False
+            else:
+                self._arm_watchdog()
         self._adapter.set_sv(target)
         return self._json({'requested': value, 'sv': target, 'clamped': target != value})
 
