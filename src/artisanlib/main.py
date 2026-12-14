@@ -8320,6 +8320,13 @@ class ApplicationWindow(QMainWindow):
                 self.pidcontrol.setSV(self.sliderSV.value(),False)
         except Exception as e: # pylint: disable=broad-except
             _log.exception(e)
+        if self.webapi_server is not None:
+            # only the UI calls this (SV slider released / value typed): tell the local control API it is the
+            # user's SV nudge, not a takeover
+            try:
+                self.webapi_server.note_user_sv(self.sliderSV.value())
+            except Exception as e: # pylint: disable=broad-except
+                _log.exception(e)
 
     # if setValue=False, the slider is only moved without a change signal being issued
     def moveSVslider(self, v:float, setValue:bool = True) -> None:

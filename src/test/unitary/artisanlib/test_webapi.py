@@ -1306,3 +1306,45 @@ async def test_user_slider_touches_forgotten_when_a_roast_starts(adapter:FakeAda
         assert state['control']['hand_moves'] == {'0': {'value': 45, 'seq': 2}} # seq keeps counting
     finally:
         await client.close()
+
+
+@pytest.mark.asyncio
+async def test_user_sv_nudge_does_not_lock(adapter:FakeAdapter) -> None:
+    # 2026-12-13: Kenneth nudges the SV slider while a client steers the SV: his value is a nudge, no lock
+    api = WebAPI(adapter, WebAPIConfig(min_interval=0))
+    client = await make_client(api)
+    try:
+        assert (await client.post('/api/v1/sv', json={'value': 300})).status == 200
+        _age_writes(api)
+        adapter.pid['sv'] = 306.0 # the user drags the SV slider
+        api.note_user_sv(306)
+        _age_writes(api)
+        state = await (await client.get('/api/v1/state')).json()
+        assert state['control']['override'] is False
+        assert state['control']['hand_moves']['sv'] == {'value': 306.0, 'seq': 1}
+        assert (await client.post('/api/v1/sv', json={'value': 310})).status == 200 # the client carries on
+    finally:
+        await client.close()
+
+
+@pytest.mark.asyncio
+async def test_heat_touch_switching_pid_off_does_not_lock(adapter:FakeAdapter) -> None:
+    # 2026-12-13 on the M2: dragging the Burner while the PID is on switches the PID off. That is the user's
+    # nudge: no lock, and the client may switch the PID back on
+    adapter.heat = 3
+    api = WebAPI(adapter, WebAPIConfig(min_interval=0))
+    client = await make_client(api)
+    try:
+        assert (await client.post('/api/v1/sv', json={'value': 300})).status == 200
+        assert (await client.post('/api/v1/pid', json={'on': True})).status == 200
+        _age_writes(api)
+        api.note_user_slider(3, 70)
+        adapter.pid['active'] = False
+        adapter.values[3] = 70
+        _age_writes(api)
+        state = await (await client.get('/api/v1/state')).json()
+        assert state['control']['override'] is False
+        assert (await client.post('/api/v1/pid', json={'on': True})).status == 200
+        assert adapter.pid['active'] is True
+    finally:
+        await client.close()

@@ -167,6 +167,7 @@ class ControlState:
     # slider values this tells a user's touch apart from a PID or quantifier moving the slider, e.g. the heat slider
     # while the PID drives it. seq grows with every touch, so a client sees each one. Reported, never locks.
     hand_moves: dict[int, tuple[int, int]] = field(default_factory=dict)
+    hand_sv: tuple[float, int]|None = None   # the user's last SV from Artisan's UI (value, seq)
     hand_seq: int = 0
     watchdog_armed: bool = False
     watchdog_tripped: bool = False
@@ -255,7 +256,9 @@ class WebAPI:
                 'override': self._control.override,
                 'override_reason': self._control.override_reason,
                 'manual_sliders': sorted(self._control.manual_sliders),
-                'hand_moves': {str(n): {'value': v, 'seq': q} for n, (v, q) in sorted(self._control.hand_moves.items())},
+                'hand_moves': {**{str(n): {'value': v, 'seq': q} for n, (v, q) in sorted(self._control.hand_moves.items())},
+                               **({'sv': {'value': self._control.hand_sv[0], 'seq': self._control.hand_sv[1]}}
+                                  if self._control.hand_sv is not None else {})},
                 'watchdog_armed': self._control.watchdog_armed,
                 'watchdog_tripped': self._control.watchdog_tripped,
                 'watchdog_timeout': self._config.watchdog_timeout,
@@ -373,6 +376,7 @@ class WebAPI:
         c.expected_shift = None
         c.manual_sliders.clear()
         c.hand_moves.clear()
+        c.hand_sv = None
 
     def note_user_slider(self, n:int, value:int) -> None:
         """Called by Artisan when the user sets slider n in the UI (drag released or value typed)."""
@@ -380,6 +384,23 @@ class WebAPI:
             c = self._control
             c.hand_seq += 1
             c.hand_moves[n] = (int(value), c.hand_seq)
+            if n == self._adapter.heat_slider():
+                # touching the heat slider switches the PID off (seen on the Kaleido M2, 2026-12-13): that is the
+                # user's nudge, not a takeover; the client may switch the PID back on
+                c.expected_pid = None
+
+    def note_user_sv(self, value:float) -> None:
+        """Called by Artisan when the user sets the SV in the UI (SV slider released or value typed).
+        A nudge, not a takeover: the user's SV becomes the expected one and is reported in hand_moves['sv']."""
+        with self._lock:
+            c = self._control
+            c.hand_seq += 1
+            c.hand_sv = (float(value), c.hand_seq)
+            if c.expected_sv is not None:
+                c.expected_sv = float(value)
+                slack = SV_SETTLE_SLACK * SV_TOLERANCE  # the M2 rounds SVs to whole deg C
+                c.sv_settle_range = (float(value) - slack, float(value) + slack)
+                c.last_sv_write = time.monotonic()
 
     def _pid_driven_slider(self) -> int|None:
         """The heat slider while the PID is active (the PID moves it), else None."""
